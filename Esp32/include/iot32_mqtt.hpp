@@ -1,137 +1,182 @@
 #pragma once
-#include "iot32_functions.hpp"
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  iot32_mqtt.hpp                                              ║
+// ║  Conexión al broker Mosquitto, publicación de 15 canales     ║
+// ║  y recepción de comandos de control via JSON                 ║
+// ╚══════════════════════════════════════════════════════════════╝
+//
+//  Payload publicado en MQTT_TOPIC_PUB ("Plc/Esp32"):
+//  {
+//    "dispositivo_uuid": "452d7611-...",
+//    "ds1_temp":   { "uuid": "...", "value": 23.50 },
+//    "ds2_temp":   { "uuid": "...", "value": 22.10 },
+//    "bme_temp":   { "uuid": "...", "value": 24.00 },
+//    "bme_hum":    { "uuid": "...", "value": 65.00 },
+//    "bme_pres":   { "uuid": "...", "value": 1012.50 },
+//    "luz":        { "uuid": "...", "state": true  },
+//    "nivel_alto": { "uuid": "...", "state": false },
+//    "nivel_bajo": { "uuid": "...", "state": false },
+//    "relay1":     { "uuid": "...", "state": false },
+//    "relay2":     { "uuid": "...", "state": false },
+//    "relay3":     { "uuid": "...", "state": false },
+//    "mos1":       { "uuid": "...", "state": false },
+//    "mos2":       { "uuid": "...", "state": false },
+//    "mos3":       { "uuid": "...", "state": false },
+//    "mos4":       { "uuid": "...", "state": false }
+//  }
+//
+//  Comandos recibidos en MQTT_TOPIC_CMD ("Plc/Esp32/cmd"):
+//    {"relay1":"on"} | {"mos3":"off"} | {"allon":true} | {"alloff":true}
+// ──────────────────────────────────────────────────────────────
+
 #include "iot32_header.hpp"
-#include <PubSubClient.h>
-#include <WiFi.h>
+#include "iot32_functions.hpp"   // setRelay, setMosfet, setAll, sensorsReadAll
 
-WiFiClient espClient;
-PubSubClient mqttClient(espClient);
+// ──────────────────────────────────────────────
+//  CLIENTE MQTT
+// ──────────────────────────────────────────────
+static WiFiClient   _wifiCli;
+static PubSubClient _mqttCli(_wifiCli);
 
-char topic[150];
-String mqtt_data = "";
-long lastMqttReconnectAttempt = 0;
-long lastMsg = 0;
+static const uint32_t _MQTT_RECONNECT_MS = 5000;
+static unsigned long  _mqttLastReconn    = 0;
 
-void callback(char *topic, byte *payload, unsigned int length);
-String Json();
+// ──────────────────────────────────────────────
+//  CALLBACK — comandos entrantes
+// ──────────────────────────────────────────────
+static void _mqttOnMessage(const char* topic, byte* payload, unsigned int len) {
+    char buf[256] = {0};
+    if (len >= sizeof(buf)) return;
+    memcpy(buf, payload, len);
 
-char willTopic[150];
-bool willQoS = 0;
-bool willRetain = false;
-String willMessage = "{\"connected\": false}";
-bool cleanSession = true;
+    Serial.printf("[MQTT] CMD [%s]: %s\n", topic, buf);
 
-// -------------------------------------------------------------------
-// MQTT Connect
-// -------------------------------------------------------------------
-boolean mqtt_connect() {
-  mqttClient.setServer(mqtt_server, mqtt_port);
-  mqttClient.setCallback(callback);
-  log("[ INFO ] Intentando conexión al Broker MQTT...");
+    StaticJsonDocument<256> doc;
+    if (deserializeJson(doc, buf) != DeserializationError::Ok) {
+        Serial.println("[MQTT] JSON inválido");
+        return;
+    }
 
-  String topic_publish = String(mqtt_topic_publish);
-  topic_publish.toCharArray(willTopic, 150);
+    // Relés
+    if (doc.containsKey("relay1")) setRelay(1, String(doc["relay1"].as<const char*>()) == "on");
+    if (doc.containsKey("relay2")) setRelay(2, String(doc["relay2"].as<const char*>()) == "on");
+    if (doc.containsKey("relay3")) setRelay(3, String(doc["relay3"].as<const char*>()) == "on");
 
-  const char *client_id = mqtt_cloud_id;
+    // MOSFETs
+    if (doc.containsKey("mos1"))   setMosfet(1, String(doc["mos1"].as<const char*>()) == "on");
+    if (doc.containsKey("mos2"))   setMosfet(2, String(doc["mos2"].as<const char*>()) == "on");
+    if (doc.containsKey("mos3"))   setMosfet(3, String(doc["mos3"].as<const char*>()) == "on");
+    if (doc.containsKey("mos4"))   setMosfet(4, String(doc["mos4"].as<const char*>()) == "on");
 
-  boolean connected = false;
+    // Masivos
+    if (doc.containsKey("allon")  && doc["allon"].as<bool>())   setAll(true);
+    if (doc.containsKey("alloff") && doc["alloff"].as<bool>())  setAll(false);
+}
 
-  if (strlen(mqtt_user) > 0) {
-    connected = mqttClient.connect(client_id, mqtt_user, mqtt_password,
-                                   willTopic, willQoS, willRetain,
-                                   willMessage.c_str(), cleanSession);
-  } else {
-    connected = mqttClient.connect(client_id, NULL, NULL, willTopic, willQoS,
-                                   willRetain, willMessage.c_str(),
-                                   cleanSession);
-  }
+// ──────────────────────────────────────────────
+//  RECONEXIÓN AL BROKER
+// ──────────────────────────────────────────────
+static bool _mqttReconnect() {
+    if (WiFi.status() != WL_CONNECTED) return false;
 
-  if (connected) {
-    log("[ INFO ] Conectado al Broker MQTT");
-    String topic_subscribe = String(mqtt_topic_subscribe);
-    topic_subscribe.toCharArray(topic, 150);
+    Serial.printf("[MQTT] Conectando a %s:%u ...\n", gCfg.mqtt_server, gCfg.mqtt_port);
 
-    if (mqttClient.subscribe(topic, mqtt_qos)) {
-      log("[ INFO ] Suscrito: " + String(topic));
+    String cid = "IoT32_" + String((uint32_t)ESP.getEfuseMac(), HEX);
+    bool ok = _mqttCli.connect(cid.c_str(), gCfg.mqtt_user, gCfg.mqtt_pass);
+
+    if (ok) {
+        gMqttConnected = true;
+        _mqttCli.subscribe(MQTT_TOPIC_CMD);
+        Serial.printf("[MQTT] Conectado | Suscrito a: %s\n", MQTT_TOPIC_CMD);
     } else {
-      log("[ ERROR ] Failed, to suscribe!");
+        gMqttConnected = false;
+        Serial.printf("[MQTT] Fallo | estado: %d\n", _mqttCli.state());
     }
-    if (mqtt_status_send) {
-      mqttClient.publish(willTopic, "{\"connected\": true}", mqtt_retain);
-    }
-  } else {
-    log(String("[ ERROR ] Fallo conexión MQTT, rc= ") +
-        String(mqttClient.state()));
-    return (0);
-  }
-  return (1);
+    return ok;
 }
 
-// -------------------------------------------------------------------
-// Manejo de los Mensajes Entrantes
-// -------------------------------------------------------------------
-void callback(char *topic, byte *payload, unsigned int length) {
-  String str_topic(topic);
-  String mensaje((char *)payload, length);
-  mensaje.trim();
-
-  mqttRX();
-  log("[ INFO ] Topico -->" + str_topic);
-  log("[ INFO ] Mensaje -->" + mensaje);
+// ──────────────────────────────────────────────
+//  mqttBegin()
+// ──────────────────────────────────────────────
+inline void mqttBegin() {
+    _mqttCli.setServer(gCfg.mqtt_server, gCfg.mqtt_port);
+    _mqttCli.setCallback(_mqttOnMessage);
+    _mqttCli.setBufferSize(1536);
+    _mqttReconnect();
 }
 
-// -------------------------------------------------------------------
-// Manejo de los Mensajes Salientes
-// -------------------------------------------------------------------
-void mqtt_publish() {
-  String topic = String(mqtt_topic_publish);
-
-  if (strlen(mqtt_custom_message) > 0) {
-    mqtt_data = String(mqtt_custom_message);
-  } else {
-    mqtt_data = Json();
-  }
-
-  mqttClient.publish(topic.c_str(), mqtt_data.c_str(), mqtt_retain);
-  mqtt_data = "";
-  mqttTX();
-}
-
-// -------------------------------------------------------------------
-// JSON con información del Dispositivo para envio por MQTT
-// -------------------------------------------------------------------
-String Json() {
-  String response;
-  DynamicJsonDocument jsonDoc(512);
-  
-  // Usar el ID del dispositivo configurado como dispositivo_uuid
-  jsonDoc["dispositivo_uuid"] = String(mqtt_cloud_id);
-  
-  // Leer el valor del ADC0 (GPIO 0 en ESP32-C3)
-  int valor = analogRead(0);
-  jsonDoc["valor"] = valor;
-
-  serializeJson(jsonDoc, response);
-  return response;
-}
-
-// -------------------------------------------------------------------
-// MQTT Loop Principal
-// -------------------------------------------------------------------
-void mqttLoop() {
-  if (mqtt_cloud_enable) {
-    if (!mqttClient.connected()) {
-      long now = millis();
-      if ((now < 10000) || ((now - lastMqttReconnectAttempt) > 10000)) {
-        lastMqttReconnectAttempt = now;
-        if (mqtt_connect()) {
-          lastMqttReconnectAttempt = 0;
+// ──────────────────────────────────────────────
+//  mqttLoop()
+//  Mantiene la conexión y ejecuta el ciclo MQTT.
+//  Llamar desde loop() principal.
+// ──────────────────────────────────────────────
+inline void mqttLoop() {
+    if (!_mqttCli.connected()) {
+        gMqttConnected = false;
+        unsigned long now = millis();
+        if (now - _mqttLastReconn > _MQTT_RECONNECT_MS) {
+            _mqttLastReconn = now;
+            _mqttReconnect();
         }
-        setOnSingle(MQTTLED);
-      }
     } else {
-      mqttClient.loop();
-      setOffSingle(MQTTLED);
+        gMqttConnected = true;
+        _mqttCli.loop();
     }
-  }
+}
+
+// ──────────────────────────────────────────────
+//  mqttPublish()
+//  Construye el payload JSON de 15 canales y
+//  lo publica en MQTT_TOPIC_PUB.
+//  Retorna true si la publicación fue exitosa.
+// ──────────────────────────────────────────────
+inline bool mqttPublish() {
+    if (!_mqttCli.connected()) return false;
+
+    SensorData sd = sensorsReadAll();
+
+    // JSON de 15 canales + dispositivo_uuid (~1400 bytes)
+    StaticJsonDocument<1536> doc;
+    doc["dispositivo_uuid"] = gCfg.mqtt_id;
+
+    // ── Temperatura / Humedad / Presión (value) ──────────────
+    auto addVal = [&](const char* key, const char* uuid, float val) {
+        JsonObject o = doc.createNestedObject(key);
+        o["uuid"]  = uuid;
+        o["value"] = round(val * 100.0f) / 100.0f;  // 2 decimales sin String
+    };
+
+    addVal("ds1_temp",  UUID_DS1_TEMP,   sd.ds1_temp);
+    addVal("ds2_temp",  UUID_DS2_TEMP,   sd.ds2_temp);
+    addVal("bme_temp",  UUID_BME_TEMP,   sd.bme_temp);
+    addVal("bme_hum",   UUID_BME_HUM,    sd.bme_hum);
+    addVal("bme_pres",  UUID_BME_PRES,   sd.bme_pres);
+
+    // ── Entradas / Actuadores (state) ────────────────────────
+    auto addState = [&](const char* key, const char* uuid, bool state) {
+        JsonObject o = doc.createNestedObject(key);
+        o["uuid"]  = uuid;
+        o["state"] = state;
+    };
+
+    addState("luz",        UUID_LUZ,         sd.luz);
+    addState("nivel_alto", UUID_NIVEL_ALTO,   sd.nivel_alto);
+    addState("nivel_bajo", UUID_NIVEL_BAJO,   sd.nivel_bajo);
+    addState("relay1",     UUID_RELAY1,       sd.relay1);
+    addState("relay2",     UUID_RELAY2,       sd.relay2);
+    addState("relay3",     UUID_RELAY3,       sd.relay3);
+    addState("mos1",       UUID_MOS1,         sd.mos1);
+    addState("mos2",       UUID_MOS2,         sd.mos2);
+    addState("mos3",       UUID_MOS3,         sd.mos3);
+    addState("mos4",       UUID_MOS4,         sd.mos4);
+
+    // ── Serializar y publicar ─────────────────────────────────
+    char buf[1536];
+    size_t n = serializeJson(doc, buf, sizeof(buf));
+
+    bool ok = _mqttCli.publish(MQTT_TOPIC_PUB, buf, n);
+    if (ok) gMqttPubCount++;
+    Serial.printf("[MQTT] %s (%u bytes) -> %s\n",
+        ok ? "PUB OK" : "PUB FAIL", n, MQTT_TOPIC_PUB);
+    return ok;
 }

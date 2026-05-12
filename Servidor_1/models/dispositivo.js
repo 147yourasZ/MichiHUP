@@ -13,20 +13,30 @@ const DispositivoSchema = Schema({
     },
     uuid: {
         type: String,
-        required: [true, 'El UUID es obligatorio'],
+        required: [true, 'El UUID del dispositivo es obligatorio'],
         unique: true,
         default: () => crypto.randomUUID()
     },
     fecha_agregacion: {
         type: Date,
         default: Date.now
-    }
+    },
+    sensores: [{
+        uuid: {
+            type: String,
+            required: true,
+            default: () => crypto.randomUUID()
+        },
+        tipo: {
+            type: String,
+            required: true
+        }
+    }]
 });
 
-// Limpiar la respuesta JSON para no mostrar la versión __v
 DispositivoSchema.methods.toJSON = function() {
     const { __v, _id, ...dispositivo } = this.toObject();
     return dispositivo;
-}
+};
 
 module.exports = model('Dispositivo', DispositivoSchema);

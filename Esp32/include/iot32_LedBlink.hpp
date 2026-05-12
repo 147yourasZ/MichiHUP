@@ -1,79 +1,45 @@
-
 #pragma once
-#include <Arduino.h>
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  iot32_LedBlink.hpp                                          ║
+// ║  Parpadeo no bloqueante del LED integrado                    ║
+// ║  para señalizar estado de WiFi y MQTT                        ║
+// ╚══════════════════════════════════════════════════════════════╝
 
-bool ioBlink = false;
-unsigned long milOld;
-int rndTemp = 0;
+#include "iot32_header.hpp"
 
-// -------------------------------------------------------------------
-// Off un Led/Relay/Actuador
-// -------------------------------------------------------------------
-void setOffSingle(int _pin) {
-  digitalWrite(_pin, LOW); // 0
+// LED integrado en el ESP32-S3-DevKitC (GPIO 48 en la mayoría de boards)
+// Ajusta si tu board usa un pin diferente
+#ifndef LED_BUILTIN
+  #define LED_BUILTIN 48
+#endif
+
+// Patrones de parpadeo (ms encendido / ms apagado)
+// Sin WiFi    → pulso rápido: 100/100
+// WiFi OK, sin MQTT → pulso medio: 300/300
+// Todo OK     → latido lento: 100/1900 (un destello cada 2 s)
+static unsigned long _ledLastToggle = 0;
+static bool          _ledState      = false;
+
+inline void ledBlinkBegin() {
+    pinMode(LED_BUILTIN, OUTPUT);
+    digitalWrite(LED_BUILTIN, LOW);
 }
-// -------------------------------------------------------------------
-// On un Led/Relay/Actuador
-// -------------------------------------------------------------------
-void setOnSingle(int _pin) {
-  digitalWrite(_pin, HIGH); // 1
-}
-// -------------------------------------------------------------------
-// On/Off un Led/Relay/Actuador segun Estados
-// -------------------------------------------------------------------
-void setOnOffSingle(int _pin, bool status) {
-  if (status) {
-    digitalWrite(_pin, HIGH);
-  } else {
-    digitalWrite(_pin, LOW);
-  }
-}
-// -------------------------------------------------------------------
-// Simple blinking function - Pestañeo para Alarmas tiempo variable
-// -------------------------------------------------------------------
-void blinkSingle(int speed, int _pin) {
-  if ((milOld + speed) < millis()) {
-    milOld = millis();
-    if (ioBlink == false) {
-      digitalWrite(_pin, HIGH);
-      ioBlink = true;
+
+inline void ledBlinkLoop() {
+    unsigned long now = millis();
+    unsigned long interval;
+
+    if (!gWifiConnected) {
+        interval = 100;          // rápido: sin WiFi
+    } else if (!gMqttConnected) {
+        interval = 300;          // medio: WiFi OK pero sin MQTT
     } else {
-      digitalWrite(_pin, LOW);
-      ioBlink = false;
+        interval = _ledState ? 100 : 1900;  // latido: todo OK
     }
-  }
-}
-// -------------------------------------------------------------------
-// Parpadeo Asincrónico Tiempo On y Tiempo Off tiempo variable
-// -------------------------------------------------------------------
-void blinkSingleAsy(int timeHigh, int timeLow, int _pin) {
-  if (ioBlink == false) {
-    if ((milOld + timeHigh) < millis()) {
-      milOld = millis();
-      digitalWrite(_pin, LOW);
-      ioBlink = true;
+
+    if (now - _ledLastToggle >= interval) {
+        _ledLastToggle = now;
+        _ledState = !_ledState;
+        digitalWrite(LED_BUILTIN, _ledState ? HIGH : LOW);
     }
-  } else {
-    if ((milOld + timeLow) < millis()) {
-      milOld = millis();
-      digitalWrite(_pin, HIGH);
-      ioBlink = false;
-    }
-  }
-}
-// -------------------------------------------------------------------
-// Blinking with randomised delay como para TX/RX de Datos
-// -------------------------------------------------------------------
-void blinkRandomSingle(int minTime, int maxTime, int _pin) {
-  if ((milOld + rndTemp) < millis()) {
-    milOld = millis();
-    rndTemp = random(minTime, maxTime);
-    if (ioBlink == false) {
-      digitalWrite(_pin, HIGH);
-      ioBlink = true;
-    } else {
-      digitalWrite(_pin, LOW);
-      ioBlink = false;
-    }
-  }
 }

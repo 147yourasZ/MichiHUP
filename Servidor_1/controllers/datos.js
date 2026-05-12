@@ -1,68 +1,82 @@
 const { response, request } = require('express');
 const { Dato, Dispositivo } = require('../models');
 
-/**
- * Obtiene todas las lecturas de los sensores.
- */
 const datosGet = async (req = request, res = response) => {
     try {
-        const { limite = 50, desde = 0, uuid } = req.query;
-
-        const query = uuid ? { dispositivo_uuid: uuid } : {};
-
+        const { limite = 50, desde = 0, sensor_uuid } = req.query;
+        const query = sensor_uuid ? { sensor_uuid } : {};
         const [total, datos] = await Promise.all([
             Dato.countDocuments(query),
             Dato.find(query)
                 .skip(Number(desde))
                 .limit(Number(limite))
-                .sort({ fecha_insercion: -1 }) // Mostrar los más recientes primero
+                .sort({ fecha_insercion: -1 })
         ]);
-
-        res.json({
-            total,
-            datos
-        });
+        res.json({ total, datos });
     } catch (error) {
         console.error(error);
-        res.status(500).json({
-            msg: 'Error al obtener los datos'
-        });
+        res.status(500).json({ msg: 'Error al obtener los datos' });
     }
-}
+};
 
-/**
- * Registra una nueva lectura de sensor.
- */
 const datosPost = async (req, res = response) => {
     try {
-        const { dispositivo_uuid, valor } = req.body;
+        const payload = req.body;
+        if (!payload || typeof payload !== 'object') {
+            return res.status(400).json({ msg: 'Payload inválido' });
+        }
+        const { dispositivo_uuid, ...mediciones } = payload;
 
-        // Opcional: Verificar que el dispositivo exista
-        const existeDispositivo = await Dispositivo.findOne({ uuid: dispositivo_uuid });
-        if (!existeDispositivo) {
-            return res.status(404).json({
-                msg: `El dispositivo con UUID ${dispositivo_uuid} no está registrado`
-            });
+        if (dispositivo_uuid) {
+            const dispositivoExiste = await Dispositivo.findOne({ uuid: dispositivo_uuid });
+            if (!dispositivoExiste) {
+                return res.status(404).json({ msg: `Dispositivo ${dispositivo_uuid} no registrado` });
+            }
         }
 
-        const dato = new Dato({ dispositivo_uuid, valor });
+        const operaciones = [];
+        const errores = [];
 
-        // Guardar en DB
-        await dato.save();
+        for (const [nombreClave, objeto] of Object.entries(mediciones)) {
+            if (!objeto || !objeto.uuid) {
+                errores.push(`${nombreClave}: falta UUID`);
+                continue;
+            }
+            const sensor_uuid = objeto.uuid;
+            const dispositivoConSensor = await Dispositivo.findOne({ 'sensores.uuid': sensor_uuid });
+            if (!dispositivoConSensor) {
+                errores.push(`${nombreClave} (${sensor_uuid}): sensor no registrado en ningún dispositivo`);
+                continue;
+            }
+
+            const nuevoDato = { sensor_uuid };
+            if ('value' in objeto) nuevoDato.valor = Number(objeto.value);
+            if ('state' in objeto) nuevoDato.estado = Boolean(objeto.state);
+
+            if (!('value' in objeto) && !('state' in objeto)) {
+                errores.push(`${nombreClave} (${sensor_uuid}): debe contener 'value' o 'state'`);
+                continue;
+            }
+
+            operaciones.push(new Dato(nuevoDato).save());
+        }
+
+        const resultados = await Promise.allSettled(operaciones);
+        const insertados = resultados.filter(r => r.status === 'fulfilled').length;
+        const fallos = resultados.filter(r => r.status === 'rejected').length;
 
         res.status(201).json({
-            dato
+            msg: `Procesadas ${Object.keys(mediciones).length} claves. Insertados: ${insertados}, fallos: ${fallos}`,
+            detalles: errores.length ? errores : undefined,
+            totalInsertados: insertados
         });
     } catch (error) {
         console.error(error);
-        res.status(400).json({
-            msg: 'Error al registrar el dato del sensor',
-            error: error.message
-        });
+        res.status(500).json({ msg: 'Error interno al procesar los datos' });
     }
-}
+};
 
 module.exports = {
     datosGet,
     datosPost
-}
+};

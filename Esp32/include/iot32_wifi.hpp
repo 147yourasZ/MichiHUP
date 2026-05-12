@@ -1,155 +1,78 @@
 #pragma once
-#include "iot32_functions.hpp"
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  iot32_wifi.hpp                                              ║
+// ║  Conexión y reconexión Wi-Fi                                 ║
+// ╚══════════════════════════════════════════════════════════════╝
+
 #include "iot32_header.hpp"
-#include <DNSServer.h>
-#include <ESPmDNS.h>
-#include <WiFi.h>
 
-const byte DNSSERVER_PORT = 53;
-DNSServer dnsServer;
+static const uint8_t  _WIFI_MAX_RETRIES   = 20;
+static const uint16_t _WIFI_RETRY_DELAY   = 500;    // ms entre intentos
+static const uint32_t _WIFI_RECHECK_MS    = 10000;  // ms entre chequeos en loop
 
-IPAddress ap_IPv4(192, 168, 4, 1);
-IPAddress ap_subnet(255, 255, 255, 0);
+static unsigned long _wifiLastCheck = 0;
 
-// WiFi.mode(WIFI_STA)      - station mode: the ESP32 connects to an access
-// point WiFi.mode(WIFI_AP)       - access point mode: stations can connect to
-// the ESP32 WiFi.mode(WIFI_AP_STA)   - access point and a station connected to
-// another access point
+// ──────────────────────────────────────────────
+//  wifiBegin()
+//  Conecta al SSID en gCfg. Bloquea hasta
+//  conectar o agotar MAX_RETRIES.
+// ──────────────────────────────────────────────
+inline void wifiBegin() {
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname("ESP32-IoT32");
 
-int wifi_mode = WIFI_STA;
-bool wifi_change = false;
-
-unsigned long previousMillisWIFI = 0;
-unsigned long previousMillisAP = 0;
-unsigned long intervalWIFI = 30000; // 30 Segundos
-
-// http://adminesp32.local
-const char *esp_hostname = device_id;
-
-// -------------------------------------------------------------------
-// Iniciar WIFI Modo AP
-// -------------------------------------------------------------------
-void startAP() {
-  log("[ INFO ] Iniciando Punto de Acceso (AP)");
-  WiFi.softAPConfig(ap_IPv4, ap_IPv4, ap_subnet);
-  WiFi.hostname(esp_hostname);
-  WiFi.softAP(ap_ssid, ap_password, ap_chanel, ap_visibility, ap_connect);
-  log("[ INFO ] WiFi AP " + String(ap_ssid) + " - IP " +
-      ipStr(WiFi.softAPIP()));
-  dnsServer.setErrorReplyCode(DNSReplyCode::ServerFailure);
-  dnsServer.start(DNSSERVER_PORT, "*", ap_IPv4);
-  setOnSingle(APLED); // Encender LED de AP
-  wifi_mode = WIFI_AP;
-}
-// -------------------------------------------------------------------
-// Iniciar WIFI Modo Estación
-// -------------------------------------------------------------------
-void startClient() {
-  log("[ INFO ] Conectando a la red WiFi (STA)...");
-  // Nos aseguramos de que el modo sea AP+STA
-  WiFi.mode(WIFI_STA);
-  // startAP(); // Iniciamos el AP siempre
-  if (wifi_ip_static) {
-    if (!WiFi.config(CharToIP(wifi_ipv4), CharToIP(wifi_gateway),
-                     CharToIP(wifi_subnet), CharToIP(wifi_dns_primary),
-                     CharToIP(wifi_dns_secondary))) {
-      log("[ ERROR ] Falló la configuración en Modo Estación");
+    if (gCfg.wifi_static_ip) {
+        IPAddress ip, gw, sn;
+        ip.fromString(gCfg.wifi_ip);
+        gw.fromString(gCfg.wifi_gw);
+        sn.fromString(gCfg.wifi_sn);
+        WiFi.config(ip, gw, sn);
+        Serial.printf("[WiFi] IP estática: %s\n", gCfg.wifi_ip);
     }
-  }
-  WiFi.hostname(esp_hostname);
-  WiFi.begin(wifi_ssid, wifi_password);
-  log("[ INFO ] Conectando al SSID " + String(wifi_ssid));
-  byte b = 0;
-  while (WiFi.status() != WL_CONNECTED && b < 60) {
-    b++;
-    log("[ WARNING ] Intentando conexión WiFi ...");
-    vTaskDelay(500);
-    blinkSingle(100, WIFILED);
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    log("[ INFO ] WiFi conectado (" + String(WiFi.RSSI()) + ") dBm IPv4 " +
-        ipStr(WiFi.localIP()));
-    blinkRandomSingle(10, 100, WIFILED);
-    wifi_mode = WIFI_STA;
-    wifi_change = true;
-  } else {
-    log("[ ERROR ] WiFi no conectado");
-    blinkRandomSingle(10, 100, WIFILED);
-    wifi_change = true;
-    startAP();
-  }
-}
-// -------------------------------------------------------------------
-// Setup
-// -------------------------------------------------------------------
-void wifi_setup() {
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_STA);
 
-  // Siempre intentamos conectar como cliente si hay un SSID
-  if (wifi_ssid[0] != '\0') {
-    startClient();
+    Serial.printf("[WiFi] Conectando a '%s'", gCfg.wifi_ssid);
+    WiFi.begin(gCfg.wifi_ssid, gCfg.wifi_pass);
+
+    uint8_t retries = 0;
+    while (WiFi.status() != WL_CONNECTED && retries < _WIFI_MAX_RETRIES) {
+        delay(_WIFI_RETRY_DELAY);
+        Serial.print(".");
+        retries++;
+    }
+    Serial.println();
+
     if (WiFi.status() == WL_CONNECTED) {
-      log("[ INFO ] WiFI Modo Estación Conectado");
-      // Iniciar sincronización de tiempo NTP
-      configTime(-18000, 0, "pool.ntp.org", "time.nist.gov");
-      log("[ INFO ] Sincronizando hora con NTP...");
-    }
-  } else {
-    // Si no hay SSID, iniciamos solo el AP (aunque el modo sea AP_STA)
-    // startAP();
-    log("[ INFO ] WiFi en Modo Estación (Sin SSID de cliente)");
-  }
-  // Iniciar hostname broadcast en modo STA o AP
-  if (wifi_mode == WIFI_STA || wifi_mode == WIFI_AP) {
-    if (MDNS.begin(esp_hostname)) {
-      MDNS.addService("http", "tcp", 80);
-    }
-  }
-}
-// -------------------------------------------------------------------
-// Loop Modo Estación
-// -------------------------------------------------------------------
-byte w = 0;
-void wifiLoop() {
-  unsigned long currentMillis = millis();
-  if (WiFi.status() != WL_CONNECTED &&
-      (currentMillis - previousMillisWIFI >= intervalWIFI)) {
-    w++;
-    blinkSingle(100, WIFILED);
-    WiFi.disconnect(true);
-    WiFi.reconnect();
-    previousMillisWIFI = currentMillis;
-    // 2 = 1 minuto
-    if (w == 2) {
-      log("[ INFO ] Cambiando a Modo AP");
-      wifi_change = true;
-      w = 0;
-      startAP();
+        gWifiConnected = true;
+        Serial.printf("[WiFi] Conectado | IP: %s | RSSI: %d dBm\n",
+            WiFi.localIP().toString().c_str(), WiFi.RSSI());
     } else {
-      log("[ WARNING ] SSID " + String(wifi_ssid) + " desconectado ");
+        gWifiConnected = false;
+        Serial.println("[WiFi] FALLO — se reintentará en loop.");
     }
-  } else {
-    blinkSingleAsy(10, 500, WIFILED);
-  }
 }
-// -------------------------------------------------------------------
-// Loop Modo AP
-// -------------------------------------------------------------------
-byte a = 0;
-void wifiAPLoop() {
-  blinkSingleAsy(5, 100, WIFILED);
-  dnsServer.processNextRequest(); // Portal captivo DNS
-  unsigned long currentMillis = millis();
-  if ((currentMillis - previousMillisAP >= intervalWIFI) && wifi_change) {
-    a++;
-    previousMillisAP = currentMillis;
-    // 20 es igual a 10 minuto
-    if (a == 20) {
-      log("[ INFO ] Cambiando a Modo Estación");
-      wifi_change = false;
-      a = 0;
-      startClient();
+
+// ──────────────────────────────────────────────
+//  wifiLoop()
+//  Monitorea la conexión y reconecta si se cae.
+//  Llamar desde loop() principal.
+// ──────────────────────────────────────────────
+inline void wifiLoop() {
+    unsigned long now = millis();
+    if (now - _wifiLastCheck < _WIFI_RECHECK_MS) return;
+    _wifiLastCheck = now;
+
+    if (WiFi.status() != WL_CONNECTED) {
+        if (gWifiConnected) {
+            Serial.println("[WiFi] Desconectado. Reconectando...");
+            gWifiConnected = false;
+        }
+        WiFi.disconnect(true);
+        WiFi.begin(gCfg.wifi_ssid, gCfg.wifi_pass);
+    } else {
+        if (!gWifiConnected) {
+            gWifiConnected = true;
+            Serial.printf("[WiFi] Reconectado | IP: %s\n",
+                WiFi.localIP().toString().c_str());
+        }
     }
-  }
 }

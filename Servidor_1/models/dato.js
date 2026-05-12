@@ -1,14 +1,15 @@
 const { Schema, model } = require('mongoose');
 
 const DatoSchema = Schema({
-    dispositivo_uuid: {
+    sensor_uuid: {
         type: String,
-        required: [true, 'El UUID del dispositivo es obligatorio'],
-        ref: 'Dispositivo' // Opcional: permite usar populate si se busca por uuid manualmente
+        required: [true, 'El UUID del sensor es obligatorio']
     },
     valor: {
-        type: Number,
-        required: [true, 'El valor del sensor es obligatorio']
+        type: Number
+    },
+    estado: {
+        type: Boolean
     },
     fecha_insercion: {
         type: Date,
@@ -16,10 +17,9 @@ const DatoSchema = Schema({
     }
 });
 
-// Limpiar la respuesta JSON
 DatoSchema.methods.toJSON = function() {
     const { __v, _id, ...dato } = this.toObject();
     return dato;
-}
+};
 
 module.exports = model('Dato', DatoSchema);
